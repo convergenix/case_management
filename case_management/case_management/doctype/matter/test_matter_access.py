@@ -136,32 +136,16 @@ class TestMatterAccessControl(FrappeTestCase):
 		self.addCleanup(frappe.delete_doc, "Employee", employee.name, force=True)
 		return employee
 
-	def test_known_limitation_team_member_without_ownership_cannot_see_matter(self):
-		"""Documented, known gap — not a regression.
-
-		Frappe ANDs role-level DocPerm conditions with
-		permission_query_conditions. Matter's pre-existing DocPerm for "Lawyer
-		Manager" carries if_owner=1, and the only unrestricted-read role,
-		"Partners", is disabled in this bench's Role data (User.validate()
-		strips disabled roles). So a user who is on a matter's team but did not
-		personally create it is filtered out by the base role permission before
-		is_restricted or team membership is ever consulted, which makes the
-		Matter Team Item allowance this branch built unreachable in practice.
-
-		The DENY side of the ethical wall works; the ALLOW side does not.
-		Closing it means removing if_owner from Lawyer Manager's DocPerm or
-		enabling the Partners role — base permission configuration with
-		app-wide blast radius, left for a human decision. See the M1
-		access-control section of the R0 foundation design spec.
-		"""
+	def test_team_member_without_ownership_sees_restricted_matter_but_not_others(self):
+		"""A lawyer on a matter's legal team sees it, restricted or not; a matter they
+		neither created, were shared, nor are on the team of stays invisible."""
 		team_user = self._make_outsider("test_team_member_non_owner@example.com")
 		team_employee = self._make_employee_for(team_user, "Team Member Under Test")
 
 		intake = self._make_approved_intake("Team Allowance")
 		customer = self._make_customer("Team Allowance")
 		base_fields = self._matter_base_fields("Team Allowance")
-		# Must not be the team member, or the responsible_solicitor path would
-		# grant the access this test is showing to be unreachable.
+		# Must not be the team member, so only the legal-team path grants access.
 		base_fields["responsible_solicitor"] = frappe.db.get_value(
 			"Employee", {"name": ["!=", team_employee.name]}, "name"
 		)
@@ -206,9 +190,9 @@ class TestMatterAccessControl(FrappeTestCase):
 		finally:
 			frappe.set_user("Administrator")
 
-		self.assertNotIn(matter.name, visible)
-		# Not caused by is_restricted: a matter they do not own is invisible either way.
+		self.assertIn(matter.name, visible)
 		self.assertNotIn(unrestricted.name, visible)
+		self.assertFalse(has_permission(unrestricted, user=team_user))
 
 	def test_responsible_solicitor_can_see_their_own_restricted_matter(self):
 		solicitor_user = self._make_outsider("test_responsible_solicitor@example.com")
@@ -298,19 +282,9 @@ class TestMatterAccessControl(FrappeTestCase):
 			frappe.set_user("Administrator")
 
 	def test_restricted_matter_excluded_from_list_for_unrelated_user(self):
-		# Matter's own pre-existing DocPerm for "Lawyer Manager" has if_owner=1
-		# (that role can only read Matters it personally owns), and "Partners"
-		# (unrestricted read) cannot be assigned to any user because it's marked
-		# disabled in this bench's Role data (User.validate() silently strips
-		# disabled roles on every save). So: the outsider creates the matter
-		# themselves WHILE IT'S NOT YET RESTRICTED (has_permission allows
-		# creating a non-restricted matter, and if_owner is satisfied since
-		# they'll own it) — then Administrator flips is_restricted=1 on the
-		# existing document afterward (Administrator bypasses all permission
-		# checks). This isolates exactly what we're testing: does is_restricted
-		# exclude the outsider via the real permission-checked frappe.get_list
-		# path, even though they still own the record and have if_owner read
-		# access to their own documents in general.
+		# The outsider creates the matter while it is not restricted, so they see it
+		# as its owner. Administrator then restricts it: owning a matter does not get
+		# anyone past an ethical wall, so it must drop out of their list.
 		outsider = "test_outsider_user@example.com"
 		if not frappe.db.exists("User", outsider):
 			frappe.get_doc({
@@ -360,3 +334,87 @@ class TestMatterAccessControl(FrappeTestCase):
 		from case_management.case_management.doctype.matter.matter import has_permission
 		self.assertFalse(has_permission(matter, user=outsider))
 		self.assertTrue(has_permission(matter, user="Administrator"))
+
+	def _make_user_with_role(self, email, role):
+		if not frappe.db.exists("User", email):
+			frappe.get_doc({
+				"doctype": "User",
+				"email": email,
+				"first_name": role,
+				"send_welcome_email": 0,
+				"roles": [{"role": role}],
+			}).insert(ignore_permissions=True)
+			self.addCleanup(frappe.delete_doc, "User", email, force=True)
+		return email
+
+	def _make_matter(self, label, restricted=0):
+		intake = self._make_approved_intake(label)
+		customer = self._make_customer(label)
+		matter = frappe.get_doc({
+			"doctype": "Matter",
+			"client": customer.name,
+			"intake": intake.name,
+			"status": "Open",
+			"is_restricted": restricted,
+			**self._matter_base_fields(label),
+		}).insert()
+		self.addCleanup(frappe.delete_doc, "Matter", matter.name, force=True)
+		return matter
+
+	def _visible_to(self, user, names):
+		frappe.set_user(user)
+		try:
+			return frappe.get_list("Matter", filters={"name": ["in", names]}, pluck="name")
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_lawyer_sees_matter_shared_with_them_only(self):
+		from frappe.share import add as share_add
+
+		lawyer = self._make_user_with_role("test_lawyer_shared@example.com", "Lawyer")
+		shared = self._make_matter("Shared With Lawyer")
+		other = self._make_matter("Not Shared With Lawyer")
+		share_add("Matter", shared.name, lawyer, read=1, notify=0)
+
+		visible = self._visible_to(lawyer, [shared.name, other.name])
+		self.assertIn(shared.name, visible)
+		self.assertNotIn(other.name, visible)
+
+	def test_sharing_a_restricted_matter_does_not_pass_the_wall(self):
+		from frappe.share import add as share_add
+		from case_management.case_management.doctype.matter.matter import has_permission
+
+		lawyer = self._make_user_with_role("test_lawyer_wall@example.com", "Lawyer")
+		walled = self._make_matter("Walled Shared", restricted=1)
+		with self.assertRaises(frappe.PermissionError):
+			share_add("Matter", walled.name, lawyer, read=1, notify=0)
+
+		self.assertNotIn(walled.name, self._visible_to(lawyer, [walled.name]))
+		self.assertFalse(has_permission(walled, user=lawyer))
+
+	def test_restricting_a_matter_withdraws_existing_shares(self):
+		from frappe.share import add as share_add
+
+		lawyer = self._make_user_with_role("test_lawyer_unshare@example.com", "Lawyer")
+		matter = self._make_matter("Later Walled")
+		share_add("Matter", matter.name, lawyer, read=1, notify=0)
+		self.assertIn(matter.name, self._visible_to(lawyer, [matter.name]))
+
+		matter.reload()
+		matter.is_restricted = 1
+		matter.save()
+		self.assertNotIn(matter.name, self._visible_to(lawyer, [matter.name]))
+
+	def test_partner_sees_all_unrestricted_matters_but_not_walled_ones(self):
+		partner = self._make_user_with_role("test_partner_visibility@example.com", "Partners")
+		open_matter = self._make_matter("Partner Open")
+		walled = self._make_matter("Partner Walled", restricted=1)
+
+		visible = self._visible_to(partner, [open_matter.name, walled.name])
+		self.assertIn(open_matter.name, visible)
+		self.assertNotIn(walled.name, visible)
+
+	def test_managing_partner_sees_walled_matters(self):
+		mp = self._make_user_with_role("test_managing_partner@example.com", "Managing Partner")
+		walled = self._make_matter("Managing Partner Walled", restricted=1)
+		self.assertIn(walled.name, self._visible_to(mp, [walled.name]))

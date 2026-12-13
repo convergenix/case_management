@@ -128,7 +128,13 @@ doc_events = {
         "on_update": "case_management.client.update_all"
     },
     "Matter": {
-        "on_update": "case_management.client.update_all_matter"
+        "on_update": [
+            "case_management.client.update_all_matter",
+            "case_management.case_management.doctype.matter.matter.drop_shares_past_wall",
+        ]
+    },
+    "DocShare": {
+        "validate": "case_management.case_management.doctype.matter.matter.validate_matter_share"
     },
     "Legal Obligation": {
         "on_update": "case_management.case_management.doctype.obligation_reminder.obligation_reminder.generate_default_reminders"

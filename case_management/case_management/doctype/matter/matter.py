@@ -156,26 +156,45 @@ class Matter(Document):
             frappe.throw("""Please select a Custom Field Preset. """)
 
 
-# Known limitation: Frappe ANDs role-level DocPerm conditions with
-# permission_query_conditions, and Matter's base DocPerm for "Lawyer Manager"
-# carries if_owner=1 while the only unrestricted-read role ("Partners") is
-# disabled. A team member who does not personally own a matter is therefore
-# filtered out before the allowances below are consulted, so the DENY side of
-# the ethical wall holds but the ALLOW side cannot currently grant anyone
-# access to a matter they did not create. See the M1 access-control section of
-# docs/superpowers/specs/2026-10-19-lawerp-r0-foundation-design.md.
+# Who sees which matters (decided by the firm, December 2026):
+# - System Manager and Managing Partner see every matter, restricted ones included.
+# - Partners (Senior Partner, Partners) see every matter that is not restricted.
+# - Everyone else with Matter access (Lawyer, Lawyer Manager, Senior Associate) sees only
+#   the matters they created, are the responsible solicitor on, are on the legal team of,
+#   or that someone shared with them.
+# A restricted matter (an ethical wall) stays visible only to its responsible solicitor
+# and legal team, plus System Manager and Managing Partner. Creating or sharing a
+# restricted matter does not get anyone past the wall.
+WALL_BYPASS_ROLES = {"System Manager", "Managing Partner"}
+PARTNER_ROLES = WALL_BYPASS_ROLES | {"Senior Partner", "Partners"}
+
+
+def _roles(user):
+    return set(frappe.get_roles(user or frappe.session.user))
+
+
 def get_permission_query_conditions(user=None):
     if not user:
         user = frappe.session.user
-    if {"System Manager", "Managing Partner"} & set(frappe.get_roles(user)):
+    roles = _roles(user)
+    if WALL_BYPASS_ROLES & roles:
         return ""
-    return """(`tabMatter`.is_restricted = 0 or `tabMatter`.name in (
+    u = frappe.db.escape(user)
+    on_team = """(`tabMatter`.name in (
         select mti.parent from `tabMatter Team Item` mti
         inner join `tabEmployee` emp on emp.name = mti.employee
-        where emp.user_id = {user}
+        where emp.user_id = {u}
     ) or `tabMatter`.responsible_solicitor in (
-        select emp.name from `tabEmployee` emp where emp.user_id = {user}
-    ))""".format(user=frappe.db.escape(user))
+        select emp.name from `tabEmployee` emp where emp.user_id = {u}
+    ))""".format(u=u)
+    if PARTNER_ROLES & roles:
+        unrestricted_visible = "1=1"
+    else:
+        unrestricted_visible = """(`tabMatter`.owner = {u} or `tabMatter`.name in (
+        select ds.share_name from `tabDocShare` ds
+        where ds.share_doctype = 'Matter' and ds.user = {u} and ds.`read` = 1
+    ))""".format(u=u)
+    return "(ifnull(`tabMatter`.is_restricted, 0) = 0 and ({0}) or {1})".format(unrestricted_visible, on_team)
 
 
 def get_matter_access_condition(matter_column, user=None):
@@ -195,21 +214,65 @@ def get_matter_access_condition(matter_column, user=None):
     )
 
 
-# Subject to the same base-DocPerm limitation documented on
-# get_permission_query_conditions above.
 def has_permission(doc, user=None, permission_type=None):
     if not user:
         user = frappe.session.user
-    if not doc.is_restricted:
+    roles = _roles(user)
+    if WALL_BYPASS_ROLES & roles:
         return True
-    if {"System Manager", "Managing Partner"} & set(frappe.get_roles(user)):
+    if doc.is_new():
         return True
     employee = frappe.db.get_value("Employee", {"user_id": user}, "name")
-    if not employee:
-        return False
-    if doc.responsible_solicitor == employee:
+    if employee and (
+        doc.responsible_solicitor == employee
+        or frappe.db.exists("Matter Team Item", {"parent": doc.name, "employee": employee})
+    ):
         return True
-    return bool(frappe.db.exists("Matter Team Item", {"parent": doc.name, "employee": employee}))
+    if doc.is_restricted:
+        return False
+    if PARTNER_ROLES & roles or doc.owner == user:
+        return True
+    return bool(
+        frappe.db.exists("DocShare", {"share_doctype": "Matter", "share_name": doc.name, "user": user, "read": 1})
+    )
+
+
+def _behind_wall(matter_name, user):
+    """True if `user` may not see restricted `matter_name`: not on its team, not its
+    responsible solicitor, and not a System Manager or Managing Partner."""
+    if WALL_BYPASS_ROLES & _roles(user):
+        return False
+    employee = frappe.db.get_value("Employee", {"user_id": user}, "name")
+    if not employee:
+        return True
+    if frappe.db.get_value("Matter", matter_name, "responsible_solicitor") == employee:
+        return False
+    return not frappe.db.exists("Matter Team Item", {"parent": matter_name, "employee": employee})
+
+
+def validate_matter_share(doc, method=None):
+    """Frappe adds shared documents to every list regardless of permission query
+    conditions, so a share would get someone past an ethical wall. Refuse it."""
+    if doc.share_doctype != "Matter" or not doc.user:
+        return
+    if frappe.db.get_value("Matter", doc.share_name, "is_restricted") and _behind_wall(doc.share_name, doc.user):
+        frappe.throw(
+            frappe._("Matter {0} is restricted. Add {1} to its legal team instead of sharing it.").format(
+                doc.share_name, doc.user
+            ),
+            frappe.PermissionError,
+        )
+
+
+def drop_shares_past_wall(doc, method=None):
+    """When a matter becomes restricted, withdraw shares held by people outside its wall."""
+    if not doc.is_restricted:
+        return
+    for share in frappe.get_all(
+        "DocShare", filters={"share_doctype": "Matter", "share_name": doc.name}, fields=["name", "user"]
+    ):
+        if share.user and _behind_wall(doc.name, share.user):
+            frappe.delete_doc("DocShare", share.name, ignore_permissions=True)
 
 
 def create_new_folder(file_name, folder):
