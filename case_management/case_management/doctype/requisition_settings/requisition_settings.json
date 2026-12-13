@@ -1,0 +1,65 @@
+{
+ "actions": [],
+ "creation": "2026-12-13 23:45:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "issingle": 1,
+ "field_order": [
+  "help",
+  "approval_limits"
+ ],
+ "fields": [
+  {
+   "fieldname": "help",
+   "fieldtype": "HTML",
+   "label": "How it works",
+   "options": "<p class=\"text-muted\">Each purchase requisition goes to one approver, picked by its total. Rows are read from the smallest amount up; the first row the total fits under decides. Leave <b>Up to amount</b> empty on the last row to cover everything above. If the approver would be the person asking, the next row up approves instead. Leave the table empty to let requesters choose their approver.</p>"
+  },
+  {
+   "fieldname": "approval_limits",
+   "fieldtype": "Table",
+   "label": "Approval limits",
+   "options": "Requisition Approval Limit"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-13 23:45:00.000000",
+ "modified_by": "Administrator",
+ "module": "Case Management",
+ "name": "Requisition Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "permlevel": 0,
+   "print": 1,
+   "email": 1,
+   "write": 1,
+   "create": 1,
+   "share": 1
+  },
+  {
+   "role": "Managing Partner",
+   "read": 1,
+   "permlevel": 0,
+   "print": 1,
+   "email": 1,
+   "write": 1,
+   "create": 1,
+   "share": 1
+  },
+  {
+   "role": "Accounts Manager",
+   "read": 1,
+   "permlevel": 0,
+   "print": 1,
+   "email": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

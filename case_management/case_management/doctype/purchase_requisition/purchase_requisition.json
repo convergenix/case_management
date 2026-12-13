@@ -15,6 +15,7 @@
   "approver",
   "approval_status",
   "rejection_reason",
+  "paid_on",
   "items",
   "total_estimated_amount",
   "amended_from"
@@ -72,7 +73,7 @@
    "ignore_user_permissions": 1,
    "label": "Approver",
    "options": "Employee",
-   "reqd": 1
+   "description": "Filled in from Approval limits (Requisition Settings) when the firm has set them."
   },
   {
    "allow_on_submit": 1,
@@ -82,7 +83,7 @@
    "in_list_view": 1,
    "label": "Approval Status",
    "no_copy": 1,
-   "options": "Pending\nApproved\nRejected"
+   "options": "Pending\nApproved\nRejected\nPaid"
   },
   {
    "allow_on_submit": 1,
@@ -90,6 +91,15 @@
    "fieldtype": "Small Text",
    "label": "Rejection Reason",
    "no_copy": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "paid_on",
+   "fieldtype": "Date",
+   "label": "Paid on",
+   "no_copy": 1,
+   "read_only": 1,
+   "depends_on": "eval:doc.approval_status=='Paid'"
   },
   {
    "fieldname": "items",
@@ -117,7 +127,7 @@
  ],
  "is_submittable": 1,
  "links": [],
- "modified": "2026-11-11 09:00:00.000000",
+ "modified": "2026-12-13 23:45:00.000000",
  "modified_by": "Administrator",
  "module": "Case Management",
  "name": "Purchase Requisition",
