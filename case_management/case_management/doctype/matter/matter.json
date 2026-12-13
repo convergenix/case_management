@@ -281,6 +281,7 @@
   {
    "fieldname": "responsible_solicitor",
    "fieldtype": "Link",
+   "ignore_user_permissions": 1,
    "label": "Responsible Solicitor",
    "options": "Employee",
    "reqd": 1
@@ -296,7 +297,7 @@
   }
  ],
  "links": [],
- "modified": "2025-10-02 20:32:30.682934",
+ "modified": "2026-12-13 23:00:00.000000",
  "modified_by": "Administrator",
  "module": "Case Management",
  "name": "Matter",
@@ -308,11 +309,30 @@
    "delete": 1,
    "email": 1,
    "export": 1,
-   "if_owner": 1,
    "print": 1,
    "read": 1,
    "report": 1,
    "role": "Lawyer Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Lawyer",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Senior Associate",
    "share": 1,
    "write": 1
   },
@@ -325,6 +345,30 @@
    "read": 1,
    "report": 1,
    "role": "Partners",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Senior Partner",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Managing Partner",
    "share": 1,
    "write": 1
   }
