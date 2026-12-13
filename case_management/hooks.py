@@ -18,6 +18,8 @@ add_to_apps_screen = [
 		"title": "LawERP",
 		"route": "/desk/case-management/lawerp",
 		"sequence_id": 2,
+		# The lawerp app ships its own LawERP tile; hide this one where it is installed.
+		"has_permission": "case_management.api_apps.show_app_tile",
 	}
 ]
 
