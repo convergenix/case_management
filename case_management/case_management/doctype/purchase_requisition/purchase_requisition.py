@@ -5,6 +5,8 @@ from frappe.model.document import Document
 from frappe.utils import flt
 
 PRIVILEGED_ROLES = {"Managing Partner", "System Manager"}
+# Who may mark an approved requisition as paid.
+PAYING_ROLES = PRIVILEGED_ROLES | {"Accounts Manager", "Accounts User"}
 
 
 class PurchaseRequisition(Document):
@@ -17,6 +19,9 @@ class PurchaseRequisition(Document):
 
 	def validate(self):
 		self._compute_amounts()
+		self._set_approver_from_limits()
+		if not self.approver:
+			frappe.throw("Choose an Approver, or ask a Managing Partner to set Approval limits in Requisition Settings.")
 		self._validate_requester_identity()
 		self._validate_independence()
 		self._validate_approver_matter_access()
@@ -42,6 +47,27 @@ class PurchaseRequisition(Document):
 		for row in self.items:
 			row.estimated_amount = flt(row.qty) * flt(row.estimated_rate)
 		self.total_estimated_amount = sum(flt(row.estimated_amount) for row in self.items)
+
+	def _set_approver_from_limits(self):
+		"""With Approval limits set, the approver comes from the requisition's total and
+		nobody picks it by hand. Someone never approves their own request: the next band
+		up does."""
+		if self.docstatus != 0:
+			return
+		limits = approval_limits()
+		if not limits:
+			return
+		requester = _user_of(self.employee)
+		total = flt(self.total_estimated_amount)
+		eligible = [row for row in limits if not flt(row.up_to_amount) or total <= flt(row.up_to_amount)]
+		for row in eligible:
+			if not requester or _user_of(row.approver) != requester:
+				self.approver = row.approver
+				return
+		frappe.throw(
+			"Nobody else in Approval limits can approve this amount. Ask a Managing Partner to add "
+			"a higher row in Requisition Settings."
+		)
 
 	def _validate_requester_identity(self):
 		# employee != approver alone proves nothing if employee itself can be
@@ -96,7 +122,7 @@ class PurchaseRequisition(Document):
 			)
 
 		if previous_approval_status == self.approval_status:
-			decided = previous_approval_status in ("Approved", "Rejected")
+			decided = previous_approval_status in ("Approved", "Rejected", "Paid")
 			reason_changed = (self.rejection_reason or "") != (previous_rejection_reason or "")
 			if decided and reason_changed and not _is_privileged():
 				frappe.throw(
@@ -105,7 +131,13 @@ class PurchaseRequisition(Document):
 				)
 			return
 
-		if previous_approval_status in ("Approved", "Rejected"):
+		if previous_approval_status == "Approved" and self.approval_status == "Paid":
+			if not PAYING_ROLES & set(frappe.get_roles(frappe.session.user)):
+				frappe.throw("Only Accounts (or a Managing Partner/System Manager) can mark a requisition as paid.")
+			self.paid_on = self.paid_on or frappe.utils.nowdate()
+			return
+
+		if previous_approval_status in ("Approved", "Rejected", "Paid"):
 			frappe.throw(
 				f"Purchase Requisition is already {previous_approval_status} and cannot be changed."
 			)
@@ -133,6 +165,22 @@ class PurchaseRequisition(Document):
 			frappe.throw(
 				"Rejecting a Purchase Requisition requires a reason in 'Rejection Reason'."
 			)
+
+
+def approval_limits():
+	"""Approval limit rows, smallest amount first, with the open-ended row last."""
+	rows = frappe.get_all(
+		"Requisition Approval Limit",
+		filters={"parent": "Requisition Settings", "parenttype": "Requisition Settings"},
+		fields=["up_to_amount", "approver"],
+		order_by="idx asc",
+	)
+	return sorted(rows, key=lambda row: flt(row.up_to_amount) or float("inf"))
+
+
+@frappe.whitelist()
+def uses_approval_limits():
+	return bool(approval_limits())
 
 
 def _is_privileged():

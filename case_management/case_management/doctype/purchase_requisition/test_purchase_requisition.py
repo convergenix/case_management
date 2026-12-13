@@ -479,3 +479,135 @@ class TestPurchaseRequisition(FrappeTestCase):
 			frappe.db.get_value("Purchase Requisition", pr.name, ["approval_status", "docstatus"]),
 			("Approved", 1),
 		)
+
+
+class TestRequisitionApprovalLimits(FrappeTestCase):
+	"""Approval limits in Requisition Settings pick the approver by amount, and an
+	approved requisition can be marked paid by Accounts."""
+
+	def setUp(self):
+		self.tag = frappe.generate_hash(length=5)
+		settings = frappe.get_single("Requisition Settings")
+		self._saved_limits = [(r.up_to_amount, r.approver) for r in settings.approval_limits]
+		self.addCleanup(self._restore_limits)
+
+	def _restore_limits(self):
+		settings = frappe.get_single("Requisition Settings")
+		settings.set("approval_limits", [{"up_to_amount": a, "approver": e} for a, e in self._saved_limits])
+		settings.save()
+
+	def _user(self, label, roles=()):
+		email = f"pr-limit-{label}-{self.tag}@example.com".lower().replace(" ", "-")
+		user = frappe.get_doc({
+			"doctype": "User", "email": email, "first_name": label, "send_welcome_email": 0,
+			"roles": [{"role": r} for r in roles],
+		}).insert(ignore_permissions=True)
+		self.addCleanup(frappe.delete_doc, "User", user.name, force=True)
+		return user.name
+
+	def _employee(self, label, user=None):
+		emp = frappe.get_doc({
+			"doctype": "Employee", "first_name": f"{label} {self.tag}", "status": "Active",
+			"user_id": user, "create_user_permission": 0,
+		}).insert(ignore_mandatory=True)
+		self.addCleanup(frappe.delete_doc, "Employee", emp.name, force=True)
+		return emp.name
+
+	def _set_limits(self, rows):
+		settings = frappe.get_single("Requisition Settings")
+		settings.set("approval_limits", [{"up_to_amount": a, "approver": e} for a, e in rows])
+		settings.save()
+
+	def _request(self, employee, amount, approver=None, as_user=None):
+		doc = frappe.get_doc({
+			"doctype": "Purchase Requisition", "employee": employee, "approver": approver,
+			"items": [{"item_description": "Filing fees", "qty": 1, "estimated_rate": amount}],
+		})
+		if as_user:
+			frappe.set_user(as_user)
+		try:
+			doc.insert()
+		finally:
+			frappe.set_user("Administrator")
+
+		def _cleanup():
+			frappe.db.set_value("Purchase Requisition", doc.name, "docstatus", 0)
+			frappe.delete_doc("Purchase Requisition", doc.name, force=True)
+
+		self.addCleanup(_cleanup)
+		return doc
+
+	def test_approver_is_picked_by_amount(self):
+		head, mp = self._employee("Head"), self._employee("Managing")
+		lawyer_user = self._user("Lawyer", ["Employee"])
+		lawyer = self._employee("Lawyer", lawyer_user)
+		self._set_limits([(None, mp), (500000, head)])
+
+		small = self._request(lawyer, 20000, as_user=lawyer_user)
+		self.assertEqual(small.approver, head)
+		big = self._request(lawyer, 750000, as_user=lawyer_user)
+		self.assertEqual(big.approver, mp)
+
+	def test_requester_cannot_pick_another_approver_when_limits_are_set(self):
+		head, friend = self._employee("Head2"), self._employee("Friend")
+		lawyer_user = self._user("Lawyer2", ["Employee"])
+		lawyer = self._employee("Lawyer2", lawyer_user)
+		self._set_limits([(None, head)])
+		doc = self._request(lawyer, 1000, approver=friend, as_user=lawyer_user)
+		self.assertEqual(doc.approver, head)
+
+	def test_band_approver_asking_goes_to_the_next_band(self):
+		head_user = self._user("Head3", ["Employee"])
+		head = self._employee("Head3", head_user)
+		mp = self._employee("Managing3")
+		self._set_limits([(500000, head), (None, mp)])
+		doc = self._request(head, 1000, as_user=head_user)
+		self.assertEqual(doc.approver, mp)
+
+	def test_no_one_else_to_approve_is_refused(self):
+		mp_user = self._user("Solo", ["Employee"])
+		mp = self._employee("Solo", mp_user)
+		self._set_limits([(None, mp)])
+		with self.assertRaises(frappe.ValidationError):
+			self._request(mp, 1000, as_user=mp_user)
+
+	def test_only_accounts_can_mark_paid_and_paid_date_is_set(self):
+		approver = self._employee("Approver5")
+		requester = self._employee("Requester5")
+		self._set_limits([(None, approver)])
+		doc = self._request(requester, 5000)
+		doc.submit()
+		doc.approval_status = "Approved"
+		doc.save()
+
+		outsider = self._user("Outsider5")
+		doc.reload()
+		doc.approval_status = "Paid"
+		frappe.set_user(outsider)
+		try:
+			with self.assertRaises(frappe.ValidationError):
+				doc.save()
+		finally:
+			frappe.set_user("Administrator")
+
+		accounts = self._user("Accounts5", ["Accounts User"])
+		doc.reload()
+		doc.approval_status = "Paid"
+		frappe.set_user(accounts)
+		try:
+			doc.save(ignore_permissions=True)
+		finally:
+			frappe.set_user("Administrator")
+		doc.reload()
+		self.assertEqual(doc.approval_status, "Paid")
+		self.assertEqual(str(doc.paid_on), frappe.utils.nowdate())
+
+	def test_pending_cannot_jump_to_paid(self):
+		approver = self._employee("Approver6")
+		requester = self._employee("Requester6")
+		self._set_limits([(None, approver)])
+		doc = self._request(requester, 5000)
+		doc.submit()
+		doc.approval_status = "Paid"
+		with self.assertRaises(frappe.ValidationError):
+			doc.save()
