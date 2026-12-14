@@ -27,8 +27,13 @@ class FeeNote(Document):
 			previous_status = previous.status
 
 		self._validate_lines_against_wip_snapshot()
+		self._compute_charges()
+		if not self.lines and not self.charges:
+			frappe.throw("Add time entries or at least one fixed fee or disbursement.")
 
-		self.total_amount = sum(flt(row.amount) for row in self.lines)
+		self.total_amount = sum(flt(row.amount) for row in self.lines) + sum(
+			flt(row.amount) for row in self.charges
+		)
 
 		if previous_status != self.status:
 			if self.status not in TRANSITIONS.get(previous_status, set()):
@@ -94,6 +99,17 @@ class FeeNote(Document):
 		if len(approved_currencies) > 1:
 			frappe.throw("All lines on a Fee Note must share one approved currency.")
 
+	def _compute_charges(self):
+		from case_management.legal_services import is_disbursement
+
+		for row in self.charges:
+			if row.item and is_disbursement(row.item):
+				row.charge_type = "Disbursement"
+			row.qty = flt(row.qty) or 1
+			if flt(row.rate) <= 0:
+				frappe.throw(f"Charge '{row.description}' needs a rate above zero.")
+			row.amount = flt(row.qty) * flt(row.rate)
+
 	def _reserve_lines(self):
 		for row in self.lines:
 			frappe.db.sql(
@@ -120,6 +136,15 @@ class FeeNote(Document):
 			f"{row.time_entry}:{flt(row.hours)}:{flt(row.rate)}:{flt(row.amount)}" for row in self.lines
 		)
 		raw = "|".join(parts) + f"|{self.matter}|total:{flt(self.total_amount)}"
+		if self.charges:
+			# Appended only when there are charges, so notes approved before charges
+			# existed keep the same hash.
+			raw += "|charges:" + "|".join(
+				sorted(
+					f"{row.charge_type}:{row.item or ''}:{row.description}:{flt(row.qty)}:{flt(row.rate)}:{flt(row.amount)}"
+					for row in self.charges
+				)
+			)
 		return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -148,17 +173,35 @@ def _get_time_entry_snapshot(time_entry):
 
 
 def _get_or_create_legal_fees_item():
-	if not frappe.db.exists("Item", "Legal Fees"):
-		frappe.get_doc({
-			"doctype": "Item",
-			"item_code": "Legal Fees",
-			"item_name": "Legal Fees",
-			"item_group": "All Item Groups",
-			"stock_uom": "Nos",
-			"is_stock_item": 0,
-			"is_sales_item": 1,
-		}).insert(ignore_permissions=True)
-	return "Legal Fees"
+	return _get_or_create_service_item("Legal Fees")
+
+
+def _get_or_create_service_item(name):
+	from case_management.legal_services import DISBURSEMENTS_GROUP, FEES_GROUP, ensure_item
+
+	return ensure_item(name, DISBURSEMENTS_GROUP if name == "Disbursements" else FEES_GROUP)
+
+
+def _invoice_items(doc, matter):
+	"""One Legal Fees line for the time entries, then one line per fixed fee or disbursement."""
+	items = []
+	time_total = sum(flt(row.amount) for row in doc.lines)
+	if doc.lines:
+		items.append({
+			"item_code": _get_or_create_legal_fees_item(),
+			"description": f"Legal fees — {matter.name} ({doc.name})",
+			"qty": 1,
+			"rate": time_total,
+		})
+	for row in doc.charges:
+		default = "Legal Fees" if row.charge_type == "Fixed fee" else "Disbursements"
+		items.append({
+			"item_code": row.item or _get_or_create_service_item(default),
+			"description": row.description,
+			"qty": flt(row.qty) or 1,
+			"rate": flt(row.rate),
+		})
+	return items
 
 
 @frappe.whitelist()
@@ -192,7 +235,6 @@ def convert_fee_note(fee_note, idempotency_key=None):
 		frappe.throw(f"Fee Note {doc.name} is no longer Approved (already converted or changed).")
 
 	matter = frappe.get_doc("Matter", doc.matter)
-	item_code = _get_or_create_legal_fees_item()
 	company_currency = frappe.get_cached_value("Company", matter.company, "default_currency")
 
 	approved_currencies = {
@@ -202,7 +244,13 @@ def convert_fee_note(fee_note, idempotency_key=None):
 	approved_currencies.discard("")
 	if len(approved_currencies) > 1:
 		frappe.throw("All lines on a Fee Note must share one approved currency.")
-	billing_currency = approved_currencies.pop() if approved_currencies else company_currency
+	if approved_currencies:
+		billing_currency = approved_currencies.pop()
+	else:
+		# A note with only fixed fees or disbursements bills in the client's own currency.
+		billing_currency = frappe.db.get_value(
+			"Billing Details", {"customer": matter.client}, "billing_currency"
+		) or company_currency
 
 	if billing_currency == company_currency:
 		conversion_rate = 1
@@ -217,12 +265,7 @@ def convert_fee_note(fee_note, idempotency_key=None):
 		"currency": billing_currency,
 		"conversion_rate": conversion_rate,
 		"matter_id": matter.name,
-		"items": [{
-			"item_code": item_code,
-			"description": f"Legal fees — {matter.name} ({doc.name})",
-			"qty": 1,
-			"rate": doc.total_amount,
-		}],
+		"items": _invoice_items(doc, matter),
 	})
 	# ignore_mandatory works around nedu_app's unrelated custom_branch mandatory custom
 	# field in this shared bench; independently vetted to not suppress any field this

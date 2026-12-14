@@ -41,6 +41,8 @@ class TestFeeNoteConversion(FrappeTestCase):
 		resolves from the DB instead of falling through to a live API call
 		(which has no network access in this test environment and would
 		otherwise silently return 0.0)."""
+		if from_currency == to_currency:
+			return
 		existing = frappe.db.exists(
 			"Currency Exchange",
 			{"from_currency": from_currency, "to_currency": to_currency, "date": nowdate()},

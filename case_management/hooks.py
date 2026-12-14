@@ -69,7 +69,7 @@ fixtures = [
 # ------------
 
 # before_install = "case_management.install.before_install"
-# after_install = "case_management.install.after_install"
+after_install = "case_management.legal_services.ensure_catalogue"
 
 # Desk Notifications
 # ------------------
@@ -173,4 +173,5 @@ scheduler_events = {
 after_migrate = [
     "case_management.after_migrate.update_translation",
     "case_management.after_migrate.set_default_workspace",
+    "case_management.legal_services.ensure_catalogue",
 ]
