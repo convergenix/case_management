@@ -44,7 +44,18 @@ DISBURSEMENTS = [
 
 
 def ensure_catalogue():
-	"""Create the Legal Services groups and items that are missing. Safe to run on every migrate."""
+	"""Create the Legal Services groups and items that are missing. Safe to run on every migrate.
+
+	A failure here is logged rather than raised, so it can never stop a migrate halfway
+	through the other apps' after_migrate hooks."""
+	try:
+		_ensure_catalogue()
+	except Exception:
+		frappe.db.rollback()
+		frappe.log_error(title="Legal Services catalogue could not be created")
+
+
+def _ensure_catalogue():
 	if not frappe.db.exists("DocType", "Item Group") or not frappe.db.exists("Item Group", "All Item Groups"):
 		return
 	_ensure_group(ROOT_GROUP, "All Item Groups", is_group=1)
