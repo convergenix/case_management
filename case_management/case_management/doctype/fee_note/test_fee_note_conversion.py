@@ -257,3 +257,38 @@ class TestFeeNoteConversion(FrappeTestCase):
 		fee_note.reload()
 		self.assertFalse(fee_note.native_invoice)
 		self.assertEqual(fee_note.status, "Approved")
+
+	def _make_user(self, label, roles):
+		email = f"fn-{frappe.scrub(label)}-{frappe.generate_hash(length=5)}@example.com".replace("_", "-")
+		frappe.get_doc({
+			"doctype": "User", "email": email, "first_name": label, "send_welcome_email": 0,
+			"roles": [{"role": r} for r in roles],
+		}).insert(ignore_permissions=True)
+		self.addCleanup(frappe.delete_doc, "User", email, force=True)
+		return email
+
+	def test_accounts_see_fee_notes_from_finance_review_on(self):
+		fee_note, _entry = self._make_matter_with_approved_fee_note(label="Accounts Visibility")
+		accounts = self._make_user("Accounts Clerk", ["Accounts User"])
+		frappe.set_user(accounts)
+		try:
+			self.assertTrue(frappe.has_permission("Fee Note", "read", doc=fee_note))
+			self.assertIn(fee_note.name, frappe.get_list("Fee Note", pluck="name", limit_page_length=0))
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_a_lawyer_cannot_supersede_or_convert(self):
+		fee_note, _entry = self._make_matter_with_approved_fee_note(label="Lawyer Cannot Convert")
+		lawyer = self._make_user("Plain Lawyer", ["Lawyer"])
+		from case_management.case_management.doctype.fee_note.fee_note import _check_transition_role
+		frappe.set_user(lawyer)
+		try:
+			with self.assertRaises(frappe.PermissionError):
+				_check_transition_role("Approved", "Superseded")
+			with self.assertRaises(frappe.PermissionError):
+				_check_transition_role("Finance Review", "Approved")
+			with self.assertRaises(frappe.PermissionError):
+				_check_transition_role("Partner Review", "Finance Review")
+			_check_transition_role("Draft", "Partner Review")
+		finally:
+			frappe.set_user("Administrator")
