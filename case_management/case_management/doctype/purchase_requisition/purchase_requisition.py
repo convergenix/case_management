@@ -192,14 +192,36 @@ def _user_of(employee):
 
 
 def get_permission_query_conditions(user=None):
+	"""Requisitions follow their matter; the requester and the approver always see theirs, and
+	Accounts see every approved or paid one, since paying them is their job."""
 	from case_management.case_management.doctype.matter.matter import get_matter_access_condition
-	return get_matter_access_condition("`tabPurchase Requisition`.matter", user)
+
+	user = user or frappe.session.user
+	condition = get_matter_access_condition("`tabPurchase Requisition`.matter", user)
+	if not condition:
+		return ""
+	u = frappe.db.escape(user)
+	mine = """(`tabPurchase Requisition`.employee in ({emps}) or `tabPurchase Requisition`.approver in ({emps}))""".format(
+		emps=f"select emp.name from `tabEmployee` emp where emp.user_id = {u}"
+	)
+	parts = [mine, condition]
+	if PAYING_ROLES & set(frappe.get_roles(user)):
+		parts.append("(`tabPurchase Requisition`.docstatus = 1 and `tabPurchase Requisition`.approval_status in ('Approved', 'Paid'))")
+	return "(" + " or ".join(parts) + ")"
 
 
 def has_permission(doc, user=None, permission_type=None):
 	if not user:
 		user = frappe.session.user
-	if not doc.matter:
+	if not doc.matter or doc.is_new():
+		return True
+	if user in (_user_of(doc.employee), _user_of(doc.approver)):
+		return True
+	if (
+		PAYING_ROLES & set(frappe.get_roles(user))
+		and doc.docstatus == 1
+		and doc.approval_status in ("Approved", "Paid")
+	):
 		return True
 	from case_management.case_management.doctype.matter.matter import has_permission as matter_has_permission
 	matter_doc = frappe.get_cached_doc("Matter", doc.matter)

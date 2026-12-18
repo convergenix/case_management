@@ -190,9 +190,38 @@ def continue_time_tracking(time_tracking):
     return "Continued"
 
 
+# Partners sign off time for billing.
+APPROVER_ROLES = {"System Manager", "Managing Partner", "Senior Partner", "Partners"}
+
+
+def can_approve_time(user=None):
+    return bool(APPROVER_ROLES & set(frappe.get_roles(user or frappe.session.user)))
+
+
+@frappe.whitelist()
+def approve_time_entries(names):
+    """Approve several draft entries at once (the list view's action). Returns what happened."""
+    names = frappe.parse_json(names) if isinstance(names, str) else names
+    approved, skipped = [], []
+    for name in names or []:
+        try:
+            approve_time_entry(name)
+            approved.append(name)
+        except frappe.PermissionError:
+            raise
+        except frappe.ValidationError as e:
+            frappe.clear_last_message()
+            skipped.append({"name": name, "reason": str(e)})
+    return {"approved": approved, "skipped": skipped}
+
+
 @frappe.whitelist()
 def approve_time_entry(time_tracking):
+    if not can_approve_time():
+        frappe.throw("Only a partner can approve time for billing.", frappe.PermissionError)
     doc = frappe.get_doc("Time Tracking", time_tracking)
+    if not frappe.has_permission("Time Tracking", "read", doc=doc):
+        frappe.throw("You can't see this time entry's matter.", frappe.PermissionError)
     if doc.docstatus == 1:
         frappe.throw(
             "Cannot approve a submitted Time Tracking entry for WIP billing; approval must "
@@ -219,6 +248,36 @@ def approve_time_entry(time_tracking):
     doc.approved_on = now_datetime()
     doc.save(ignore_permissions=True)
     return doc.name
+
+
+# ─── Who sees which time entries ──────────────────────────────────────────────
+# Time follows its matter (Case Management's matter visibility), and everyone always
+# sees their own entries.
+
+def get_permission_query_conditions(user=None):
+    from case_management.case_management.doctype.matter.matter import get_matter_access_condition
+
+    user = user or frappe.session.user
+    condition = get_matter_access_condition("`tabTime Tracking`.matter", user)
+    if not condition:
+        return ""
+    u = frappe.db.escape(user)
+    own = """(`tabTime Tracking`.owner = {u} or `tabTime Tracking`.employee in (
+        select emp.name from `tabEmployee` emp where emp.user_id = {u}))""".format(u=u)
+    return f"({own} or {condition})"
+
+
+def has_permission(doc, user=None, permission_type=None):
+    user = user or frappe.session.user
+    if doc.is_new() or doc.owner == user:
+        return True
+    if doc.employee and frappe.db.get_value("Employee", doc.employee, "user_id") == user:
+        return True
+    if not doc.matter:
+        return True
+    from case_management.case_management.doctype.matter.matter import has_permission as matter_has_permission
+
+    return matter_has_permission(frappe.get_cached_doc("Matter", doc.matter), user=user, permission_type=permission_type)
 
 
 # ─── Internal helper ──────────────────────────────────────────────────────────

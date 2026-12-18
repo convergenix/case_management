@@ -145,3 +145,49 @@ class TestTimeTrackingWip(FrappeTestCase):
 
 		entry.reload()
 		self.assertEqual(float(entry.approved_amount), original_amount)
+
+	def _lawyer(self, label):
+		email = f"tt-{frappe.scrub(label)}-{frappe.generate_hash(length=5)}@example.com".replace("_", "-")
+		frappe.get_doc({
+			"doctype": "User", "email": email, "first_name": label, "send_welcome_email": 0,
+			"roles": [{"role": "Lawyer"}],
+		}).insert(ignore_permissions=True)
+		self.addCleanup(frappe.delete_doc, "User", email, force=True)
+		return email
+
+	def test_only_a_partner_can_approve_time(self):
+		matter, employee = self._make_matter("WIP Approver Role")
+		entry = self._make_time_entry(matter, employee)
+		lawyer = self._lawyer("Not A Partner")
+		from case_management.case_management.doctype.time_tracking.time_tracking import approve_time_entry
+		frappe.set_user(lawyer)
+		try:
+			with self.assertRaises(frappe.PermissionError):
+				approve_time_entry(entry.name)
+		finally:
+			frappe.set_user("Administrator")
+		self.assertEqual(frappe.db.get_value("Time Tracking", entry.name, "wip_status"), "Draft")
+
+	def test_time_follows_matter_visibility(self):
+		matter, employee = self._make_matter("WIP Visibility")
+		entry = self._make_time_entry(matter, employee)
+		outsider = self._lawyer("Outsider")
+		frappe.set_user(outsider)
+		try:
+			self.assertFalse(frappe.has_permission("Time Tracking", "read", doc=entry))
+			self.assertNotIn(entry.name, frappe.get_list("Time Tracking", pluck="name", limit_page_length=0))
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_everyone_sees_their_own_time(self):
+		matter, employee = self._make_matter("WIP Own Time")
+		entry = self._make_time_entry(matter, employee)
+		lawyer = self._lawyer("Own Time")
+		frappe.db.set_value("Time Tracking", entry.name, "owner", lawyer)
+		entry.reload()
+		frappe.set_user(lawyer)
+		try:
+			self.assertTrue(frappe.has_permission("Time Tracking", "read", doc=entry))
+			self.assertIn(entry.name, frappe.get_list("Time Tracking", pluck="name", limit_page_length=0))
+		finally:
+			frappe.set_user("Administrator")

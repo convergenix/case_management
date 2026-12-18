@@ -15,6 +15,21 @@ frappe.ui.form.on('Time Tracking', {
     },
 
     refresh(frm) {
+        const approver = ["System Manager", "Managing Partner", "Senior Partner", "Partners"]
+            .some((r) => frappe.user_roles.includes(r));
+        if (!frm.is_new() && approver && frm.doc.docstatus === 0
+            && frm.doc.billing === "Billable" && (frm.doc.wip_status || "Draft") === "Draft") {
+            frm.add_custom_button(__("Approve for billing"), () =>
+                frappe.xcall(
+                    "case_management.case_management.doctype.time_tracking.time_tracking.approve_time_entry",
+                    { time_tracking: frm.doc.name }
+                ).then(() => {
+                    frappe.show_alert({ message: __("Approved for billing"), indicator: "green" });
+                    frm.reload_doc();
+                })
+            ).addClass("btn-primary");
+        }
+
         const isActive = frm.doc.docstatus === 1
             && frm.doc.start_time
             && !frm.doc.end_time;

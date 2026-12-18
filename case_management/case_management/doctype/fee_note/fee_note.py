@@ -6,6 +6,13 @@ from frappe.model.document import Document
 from frappe.utils import flt, now_datetime, nowdate
 
 
+# Who may move a fee note on. System Manager and Managing Partner may do every step.
+PRIVILEGED_ROLES = {"System Manager", "Managing Partner"}
+PARTNER_ROLES = PRIVILEGED_ROLES | {"Senior Partner", "Partners"}
+ACCOUNTS_ROLES = PRIVILEGED_ROLES | {"Accounts User", "Accounts Manager"}
+# Accounts see every fee note from Finance Review on: checking and invoicing them is their job.
+FINANCE_STATUSES = ("Finance Review", "Approved", "Converted", "Superseded")
+
 TRANSITIONS = {
 	"Draft": {"Partner Review", "Returned"},
 	"Partner Review": {"Finance Review", "Returned"},
@@ -38,6 +45,7 @@ class FeeNote(Document):
 		if previous_status != self.status:
 			if self.status not in TRANSITIONS.get(previous_status, set()):
 				frappe.throw(f"Cannot move Fee Note from {previous_status} to {self.status}.")
+			_check_transition_role(previous_status, self.status)
 			if self.status == "Converted" and not self.native_invoice:
 				# The ORM path must never reach Converted on its own -- only
 				# convert_fee_note's raw-SQL claim (which runs before native_invoice
@@ -148,17 +156,75 @@ class FeeNote(Document):
 		return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _check_transition_role(previous_status, status):
+	"""Partners send a note to finance; Accounts approve it. Either may return it at their stage."""
+	roles = set(frappe.get_roles(frappe.session.user))
+	if status == "Finance Review" or (status == "Returned" and previous_status == "Partner Review"):
+		if not PARTNER_ROLES & roles:
+			frappe.throw("Only a partner can pass a fee note to finance or return it from partner review.", frappe.PermissionError)
+	if status == "Approved" or (status == "Returned" and previous_status == "Finance Review"):
+		if not ACCOUNTS_ROLES & roles:
+			frappe.throw("Only Accounts can approve a fee note or return it from finance review.", frappe.PermissionError)
+	if status == "Superseded" and not (PARTNER_ROLES | ACCOUNTS_ROLES) & roles:
+		frappe.throw("Only a partner or Accounts can supersede a fee note.", frappe.PermissionError)
+
+
+def _is_accounts(user):
+	return bool({"Accounts User", "Accounts Manager"} & set(frappe.get_roles(user)))
+
+
 def get_permission_query_conditions(user=None):
 	from case_management.case_management.doctype.matter.matter import get_matter_access_condition
-	return get_matter_access_condition("`tabFee Note`.matter", user)
+	user = user or frappe.session.user
+	condition = get_matter_access_condition("`tabFee Note`.matter", user)
+	if condition and _is_accounts(user):
+		statuses = ", ".join(frappe.db.escape(s) for s in FINANCE_STATUSES)
+		condition = f"({condition} or `tabFee Note`.status in ({statuses}))"
+	return condition
 
 
 def has_permission(doc, user=None, permission_type=None):
 	if not user:
 		user = frappe.session.user
+	if _is_accounts(user) and doc.status in FINANCE_STATUSES:
+		return True
 	from case_management.case_management.doctype.matter.matter import has_permission as matter_has_permission
 	matter_doc = frappe.get_cached_doc("Matter", doc.matter)
 	return matter_has_permission(matter_doc, user=user, permission_type=permission_type)
+
+
+# --- Buttons on the fee note --------------------------------------------------
+
+ACTIONS = {
+	# action: (allowed from, to)
+	"send_to_partner": (("Draft", "Returned"), "Partner Review"),
+	"send_to_finance": (("Partner Review",), "Finance Review"),
+	"approve": (("Finance Review",), "Approved"),
+	"return": (("Partner Review", "Finance Review"), "Returned"),
+}
+
+
+@frappe.whitelist()
+def move_fee_note(fee_note, action, reason=None):
+	"""One review step, as the buttons on the form do it. Returns the new status."""
+	if action not in ACTIONS:
+		frappe.throw(f"Unknown action {action}.")
+	doc = frappe.get_doc("Fee Note", fee_note)
+	doc.check_permission("write")
+	allowed_from, status = ACTIONS[action]
+	if doc.status not in allowed_from:
+		frappe.throw(f"This fee note is {doc.status}; it can't be moved that way.")
+	if action == "return" and not (reason or "").strip():
+		frappe.throw("Say why the fee note is being returned.")
+	if doc.status == "Returned":
+		# A returned note goes back to Draft first: that is the path the rules allow.
+		doc.status = "Draft"
+		doc.save()
+	doc.status = status
+	if reason:
+		doc.decision_reason = reason
+	doc.save()
+	return doc.status
 
 
 def _get_time_entry_snapshot(time_entry):
@@ -208,6 +274,8 @@ def _invoice_items(doc, matter):
 def convert_fee_note(fee_note, idempotency_key=None):
 	doc = frappe.get_doc("Fee Note", fee_note)
 	frappe.has_permission("Fee Note", doc=doc, ptype="write", throw=True)
+	if not ACCOUNTS_ROLES & set(frappe.get_roles(frappe.session.user)):
+		frappe.throw("Only Accounts can turn a fee note into an invoice.", frappe.PermissionError)
 
 	if doc.native_invoice:
 		return doc.native_invoice
